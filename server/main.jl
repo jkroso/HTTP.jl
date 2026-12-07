@@ -36,7 +36,15 @@ handle_requests(fn::Any, server::TCP.Listener) =
         try
           request = Request(sock)
           keepalive = get(request.meta, "Connection", "keep-alive") == "keep-alive"
-          write(sock, fn(request))
+          response = fn(request)
+          # The next request starts where this one's body ends. Throw away
+          # what the handler didn't read, or close the connection after
+          # this response when that would cost too much.
+          if !settle!(request)
+            keepalive = false
+            response isa Response && response.meta isa AbstractDict && (response.meta["Connection"] = "close")
+          end
+          write(sock, response)
         catch e
           if !isEPIPE(e)
             isopen(sock) && write(sock, Response(500))
@@ -91,6 +99,144 @@ Base.show(io::IO, r::Request) = begin
 end
 
 """
+The body of a request, read off the connection as the handler asks for it.
+It ends where the request's body ends, so a handler that reads to its end
+never reads the next request on a kept-alive connection. A chunked body comes
+out with its chunks joined, as the bytes that the client meant to send.
+
+`left` is the number of bytes of the body (or of its current chunk) still on
+the connection. `chunked` bodies read the size of each chunk as they get to
+it, and `done` says that the last one has been read.
+"""
+mutable struct Body <: IO
+  io::IO
+  left::Int
+  chunked::Bool
+  done::Bool
+  started::Bool   # a chunk has been read, so a CRLF ends it before the next chunk's size
+end
+
+Body(io::IO, length::Integer) = Body(io, length, false, length == 0, false)
+chunked_body(io::IO) = Body(io, 0, true, false, false)
+
+"The body of the request with headers `meta`, on `io`. A request with neither header has no body."
+Body(io::IO, meta::AbstractDict) = begin
+  te = cl = ""
+  for (k, v) in meta
+    key = lowercase(k)
+    key == "transfer-encoding" && (te = lowercase(v))
+    key == "content-length" && (cl = strip(v))
+  end
+  occursin("chunked", te) && return chunked_body(io)
+  n = isempty(cl) ? 0 : parse(Int, cl)
+  n >= 0 || error("negative Content-Length: $n")
+  Body(io, n)
+end
+
+"Read the size line of the next chunk. The last chunk (size 0) is followed by trailers, which are skipped."
+next_chunk!(b::Body) = begin
+  b.started && (readline(b.io); nothing)   # the CRLF after the previous chunk's bytes
+  line = readline(b.io)
+  isempty(line) && eof(b.io) && throw(EOFError())
+  b.started = true
+  b.left = parse(Int, strip(first(split(line, ';'))), base=16)
+  if b.left == 0
+    while !isempty(readline(b.io)) end   # trailers, up to the empty line
+    b.done = true
+  end
+  b
+end
+
+Base.eof(b::Body) = begin
+  b.left > 0 && return false
+  b.done && return true
+  next_chunk!(b)
+  b.done
+end
+
+
+Base.read(b::Body, ::Type{UInt8}) = begin
+  eof(b) && throw(EOFError())
+  x = read(b.io, UInt8)
+  b.left -= 1
+  b.chunked || b.left > 0 || (b.done = true)
+  x
+end
+
+"At most `n` bytes from `io`: those that have come, after waiting for one. None at its end."
+arrived(io::TCP.Conn, n::Integer) = begin
+  buf = Vector{UInt8}(undef, n)
+  k = try readbytes!(io, buf, n; all=false) catch e; e isa EOFError ? 0 : rethrow() end
+  resize!(buf, k)
+end
+arrived(io::IO, n::Integer) = eof(io) ? UInt8[] : read(io, clamp(bytesavailable(io), 1, n))
+
+"Up to `n` bytes of the body: those that have come, after waiting for one. None at its end."
+take(b::Body, n::Integer) = begin
+  eof(b) && return UInt8[]
+  bytes = arrived(b.io, min(n, b.left))
+  isempty(bytes) && throw(EOFError())
+  b.left -= length(bytes)
+  b.chunked || b.left > 0 || (b.done = true)
+  bytes
+end
+
+Base.readavailable(b::Body) = take(b, typemax(Int))
+
+Base.readbytes!(b::Body, out::Vector{UInt8}, nb::Integer=length(out)) = begin
+  n = 0
+  while n < nb && !eof(b)
+    bytes = take(b, nb - n)
+    length(out) < n + length(bytes) && resize!(out, n + length(bytes))
+    copyto!(out, n + 1, bytes, 1, length(bytes))
+    n += length(bytes)
+  end
+  n
+end
+
+Base.unsafe_read(b::Body, p::Ptr{UInt8}, n::UInt) = begin
+  while n > 0
+    bytes = take(b, n)
+    isempty(bytes) && throw(EOFError())
+    GC.@preserve bytes unsafe_copyto!(p, pointer(bytes), length(bytes))
+    p += length(bytes)
+    n -= length(bytes)
+  end
+  nothing
+end
+
+Base.read(b::Body) = begin
+  out = UInt8[]
+  while !eof(b)
+    append!(out, take(b, typemax(Int)))
+  end
+  out
+end
+
+"The most bytes of a body that the server reads and throws away to keep a connection open. Go's server keeps the same limit."
+const DRAIN_LIMIT = 256 * 1024
+
+"""
+Throw away the rest of the request's body, so that the connection is ready
+for the next request. It's false when the server should close the connection
+instead: the body had more than `limit` bytes left, or the client asked to
+send it only once the server agreed (`Expect: 100-continue`), so it may never
+come.
+"""
+settle!(req) = begin
+  b = req.data
+  (b isa Body && !b.done) || return true
+  any(((k, v),) -> lowercase(k) == "expect", req.meta) && return false
+  b.chunked || b.left <= DRAIN_LIMIT || return false
+  thrown = 0
+  while !eof(b)
+    thrown += length(take(b, DRAIN_LIMIT + 1 - thrown))
+    thrown > DRAIN_LIMIT && return false
+  end
+  true
+end
+
+"""
 parse an incoming HTTP stream into a Request object
 
 ```julia
@@ -109,7 +255,7 @@ Request(io::IO) = begin
     key, value = split(line, ": ")
     meta[key] = value
   end
-  Request{Symbol(verb)}(URI(path), meta, io)
+  Request{Symbol(verb)}(URI(path), meta, Body(io, meta))
 end
 
 verb(::Request{method}) where method = String(method)

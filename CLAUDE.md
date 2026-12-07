@@ -36,6 +36,13 @@ docker run -p 8000:80 kennethreitz/httpbin
 julia -e 'using Kip; @use "github.com/jkroso/HTTP.jl/client/test/http"'
 ```
 
+### Server tests
+```bash
+julia -e 'using Kip; include("server/test/body.jl")'     # request bodies and keep-alive
+julia -e 'using Kip; include("server/test/router.jl")'
+julia -e 'using Kip; include("server/test/cookie-session.jl")'
+```
+
 ### WebSocket client tests
 Requires the Autobahn fuzzing server:
 ```bash
@@ -71,7 +78,7 @@ The codebase has two independent halves — **client** and **server** — sharin
 - `test/websocket.jl` — WebSocket tests against the Autobahn fuzzing suite.
 
 ### Server (`server/`)
-- `main.jl` — `HTTPServer`, server-side `Request{method}` (parametric on HTTP verb), and `Response{T}`. The `serve(fn, port)` function accepts a callback and handles keep-alive, async connections, and error responses.
+- `main.jl` — `HTTPServer`, server-side `Request{method}` (parametric on HTTP verb), and `Response{T}`. The `serve(fn, port)` function accepts a callback and handles keep-alive, async connections, and error responses. A request's `data` is a `Body`: it ends where the request's body ends (Content-Length, or chunked with the chunks joined; no body when neither header is sent). After the handler returns, `settle!` throws away what it didn't read, so the next request on a kept-alive connection starts clean. Over `DRAIN_LIMIT` (256 KiB) unread, or with `Expect: 100-continue`, the response gets `Connection: close` instead.
 - `logger.jl` — Middleware-style logger with colored output via Crayons. Wraps handler to log method, URI, status, timing, and bytes.
 - `examples/` — Sample server usage.
 
